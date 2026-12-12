@@ -10,7 +10,7 @@ import (
 
 	"github.com/glojurelang/glojure/pkg/lang"
 	"github.com/glojurelang/glojure/pkg/runtime"
-	_ "github.com/glojurelang/glojure/pkg/stdlib/clojure/core"
+	_ "github.com/glojurelang/glojure/pkg/glj"
 )
 
 // A regression in AgentSubmit must kill only the child, not the test runner.

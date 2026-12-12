@@ -23,10 +23,16 @@ const (
 // availability, while lets, loops, branches, numeric promotion, and direct
 // calls follow one set of rules.
 type primitiveAOTAnalyzer struct {
-	target         *aotSpecializationTarget
-	arity          int
-	paramType      aotPrimitiveType
-	resultType     aotPrimitiveType
+	target     *aotSpecializationTarget
+	arity      int
+	paramType  aotPrimitiveType
+	resultType aotPrimitiveType
+	// paramTypes, when set, gives each parameter its own type in place
+	// of paramType, and signature the types of a typed call target in
+	// place of hasTypedTarget.
+	paramTypes []aotPrimitiveType
+	signature  func(*aotSpecializationTarget) (
+		[]aotPrimitiveType, aotPrimitiveType, bool)
 	allowFloat     bool
 	targets        map[*lang.Var]*aotSpecializationTarget
 	markUsesSelf   func()
@@ -202,7 +208,7 @@ func (a *primitiveAOTAnalyzer) hostCallType(
 		if left == float64AOTPrimitive || right == float64AOTPrimitive {
 			return float64AOTPrimitive
 		}
-	case "quotient", "remainder":
+	case "quotient", "remainder", "and", "or", "xor", "andnot":
 		if left == int64AOTPrimitive && right == int64AOTPrimitive {
 			return int64AOTPrimitive
 		}
@@ -224,17 +230,25 @@ func (a *primitiveAOTAnalyzer) invokeType(
 		return invalidAOTPrimitive
 	}
 	vr := invoke.Fn.Sub.(*ast.VarNode).Var
-	if vr == a.target.vr && a.allType(invoke.Args, locals, a.arity, a.paramType) {
+	if vr == a.target.vr && a.argTypes(invoke.Args, locals, a.ownParams()) {
 		a.markUsesSelf()
 		return a.resultType
 	}
-	if target := a.targets[vr]; target != nil &&
-		a.hasTypedTarget(target) &&
-		a.allType(invoke.Args, locals, target.arity, a.paramType) {
-		if a.markCallee != nil {
-			a.markCallee(target)
+	if target := a.targets[vr]; target != nil {
+		params, result, ok := a.targetSignature(target)
+		if ok && a.argTypes(invoke.Args, locals, params) {
+			if a.markCallee != nil {
+				a.markCallee(target)
+			}
+			return result
 		}
-		return a.resultType
+	}
+	if isAOTCoreMod(vr) && len(invoke.Args) == 2 {
+		if a.exprType(invoke.Args[0], locals) == int64AOTPrimitive &&
+			a.exprType(invoke.Args[1], locals) == int64AOTPrimitive {
+			return int64AOTPrimitive
+		}
+		return invalidAOTPrimitive
 	}
 	if vr.String() == "#'clojure.core/=" && len(invoke.Args) == 2 {
 		left := a.exprType(invoke.Args[0], locals)
@@ -246,17 +260,70 @@ func (a *primitiveAOTAnalyzer) invokeType(
 	return invalidAOTPrimitive
 }
 
-func (a *primitiveAOTAnalyzer) allType(
+// isAOTCoreMod reports whether vr is clojure.core/mod, which typed code
+// computes on int64 values without a call.
+func isAOTCoreMod(vr *lang.Var) bool {
+	return vr.String() == "#'clojure.core/mod"
+}
+
+// aotBitOperator returns the Go operator of a lower-cased Numbers bit
+// method.
+func aotBitOperator(name string) (string, bool) {
+	switch name {
+	case "and":
+		return "&", true
+	case "or":
+		return "|", true
+	case "xor":
+		return "^", true
+	case "andnot":
+		return "&^", true
+	}
+	return "", false
+}
+
+// ownParams returns the parameter types of the function being analyzed.
+func (a *primitiveAOTAnalyzer) ownParams() []aotPrimitiveType {
+	if a.paramTypes != nil {
+		return a.paramTypes
+	}
+	return uniformAOTTypes(a.arity, a.paramType)
+}
+
+// targetSignature returns the parameter and result types of the typed
+// function of a call target, if it has one this variant can call.
+func (a *primitiveAOTAnalyzer) targetSignature(
+	target *aotSpecializationTarget,
+) ([]aotPrimitiveType, aotPrimitiveType, bool) {
+	if a.signature != nil {
+		return a.signature(target)
+	}
+	if !a.hasTypedTarget(target) {
+		return nil, invalidAOTPrimitive, false
+	}
+	return uniformAOTTypes(target.arity, a.paramType), a.resultType, true
+}
+
+func uniformAOTTypes(arity int, typ aotPrimitiveType) []aotPrimitiveType {
+	types := make([]aotPrimitiveType, arity)
+	for i := range types {
+		types[i] = typ
+	}
+	return types
+}
+
+// argTypes reports whether the arguments of a call have exactly the
+// given parameter types.
+func (a *primitiveAOTAnalyzer) argTypes(
 	args []*ast.Node,
 	locals map[*lang.Symbol]aotPrimitiveType,
-	arity int,
-	typ aotPrimitiveType,
+	params []aotPrimitiveType,
 ) bool {
-	if len(args) != arity {
+	if len(args) != len(params) {
 		return false
 	}
-	for _, arg := range args {
-		if a.exprType(arg, locals) != typ {
+	for i, arg := range args {
+		if a.exprType(arg, locals) != params[i] {
 			return false
 		}
 	}

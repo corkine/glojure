@@ -8,6 +8,7 @@ GO-VERSION ?= 1.24.0
 CLOJURE-STDLIB-SOURCE-VERSION ?= 1.12.4
 
 include $M/go.mk
+include $M/gloat.mk
 include $M/perl.mk
 include $M/babashka.mk
 include $M/gh.mk
@@ -83,6 +84,8 @@ TEST-SUITE-EXPECT-LOAD-ERRORS ?= 6
 MAKES-CLEAN := \
   report.html \
   bin/ \
+  doc/benchmark/ \
+  doc/repl/glj.wasm \
   benchmark/interpreter/__pycache__/ \
   scripts/rewrite-core/.cpcache/ \
   $(TEST-SUITE-DIR) \
@@ -307,6 +310,105 @@ format: $(GO)
 	  echo "Files were formatted. Please commit the changes."; \
 	  exit 1; \
 	fi
+
+# Native binary benchmarks: Glojure vs GraalVM native-image.
+# See benchmark/native/README.md.
+BENCH-DIR := benchmark/native
+# The Gloat that gloat.mk installs under .cache/ (GLOAT-VERSION).
+BENCH-GLOAT ?= $(GLOAT)
+BENCH-GLOAT-DEP := $(filter $(GLOAT),$(BENCH-GLOAT))
+# BENCH-RUNS and BENCH-CPUS override config.yaml of the data branch.
+BENCH-JOBS ?= 1
+BENCH-PORT ?= 8642
+BENCH-USER ?= $(USER)
+# The data sets: a worktree of the branch benchmarks/<user>/<machine>.
+BENCH-STORE := benchmarks
+BENCH-CMD := go run ./$(BENCH-DIR)
+# Measuring commands pause the LocalSearch file indexer of GNOME while
+# they run, where it is installed. The builds give it a lot to index.
+BENCH-QUIET := \
+  $(if $(shell command -v localsearch),localsearch inhibit --)
+PUBLISH-REMOTE ?= origin
+BENCH-SITE-DIR := doc/benchmark
+BENCH-SITE-REPO ?= glojurelang/glojure
+BENCH-SITE-BRANCH ?= \
+  benchmarks/ingy/linux-amd64-13th-gen-intel-core-i7-1365u
+BENCH-ARGS = \
+  -gloat $(BENCH-GLOAT) \
+  $(if $(BENCH-RUNS),-runs $(BENCH-RUNS)) \
+  $(if $(BENCH-CPUS),-cpus $(BENCH-CPUS)) \
+  $(if $(BENCH-NOISY),-noisy) \
+  -jobs $(BENCH-JOBS) \
+  -port $(BENCH-PORT) \
+  -store $(BENCH-STORE) \
+  $(if $(BENCH-WORKLOADS),-workload '$(BENCH-WORKLOADS)') \
+  $(if $(BENCH-VARIANTS),-variant $(BENCH-VARIANTS)) \
+  $(if $(BENCH-MACHINE),-machine $(BENCH-MACHINE)) \
+  $(if $(BENCH-QUICK),-quick) \
+  $(if $(BENCH-FORCE),-force) \
+  $(if $(c),-commit $(c)) \
+  $(if $(old),-old $(old)) \
+  $(if $(new),-new $(new))
+
+# Build the binaries (Glojure and GraalVM -O3, or BENCH-VARIANTS).
+bench-build: $(GO) $(GLJ-CMD) $(BENCH-GLOAT-DEP) | $(BENCH-STORE)
+	$(BENCH-CMD) build $(BENCH-ARGS)
+
+# Measure what c names and store the data set: c=current (the worktree),
+# c=HEAD, c=<tag> or c=<commit>.
+bench-data: bench-commit $(GLJ-CMD) $(BENCH-GLOAT-DEP) | $(BENCH-STORE)
+	$(BENCH-QUIET) $(BENCH-CMD) data $(BENCH-ARGS)
+
+# Measure two commits together, round by round, and store both data
+# sets: make bench-compare old=v0.7.25 new=current
+bench-compare: $(GO) $(GLJ-CMD) $(BENCH-GLOAT-DEP) | $(BENCH-STORE)
+	$(BENCH-QUIET) $(BENCH-CMD) compare $(BENCH-ARGS)
+
+# Measure every GraalVM level once. The page compares a data set that
+# lacks -O1 and -O2 with these times, scaled by its own -O3 times.
+bench-graalvm: $(GO) $(BENCH-GLOAT-DEP) | $(BENCH-STORE)
+	$(BENCH-QUIET) $(BENCH-CMD) graalvm $(BENCH-ARGS)
+
+# Stop before anything is built when c is missing or not a commit.
+bench-commit: $(GO) $(BENCH-GLOAT-DEP)
+	@$(BENCH-CMD) check $(BENCH-ARGS)
+
+# Serve the page that compares two stored data sets.
+bench-serve: $(GO) $(BENCH-GLOAT-DEP) | $(BENCH-STORE)
+	$(BENCH-CMD) serve $(BENCH-ARGS)
+
+# Write the list of data sets that the published page reads.
+bench-index: $(GO) | $(BENCH-STORE)
+	@$(BENCH-CMD) index $(BENCH-ARGS)
+
+# Write the page as static files for the web site. It reads its data
+# from the branch BENCH-SITE-BRANCH of BENCH-SITE-REPO when viewed.
+bench-site: $(GO)
+	$(BENCH-CMD) site $(BENCH-ARGS) -out $(BENCH-SITE-DIR) \
+	  -site-repo $(BENCH-SITE-REPO) -site-branch $(BENCH-SITE-BRANCH)
+
+# Build the web site in ./doc/: the REPL and the benchmark page.
+site: bin/js_wasm/glj.wasm bench-site
+	cp $< doc/repl/
+
+# Publish ./doc/ on the gh-pages branch of PUBLISH-REMOTE, which GitHub
+# Pages serves.
+publish: site
+	scripts/publish-site $(PUBLISH-REMOTE)
+
+# Check out the data branch of this user and machine as a worktree.
+$(BENCH-STORE): | $(GO)
+	$(BENCH-DIR)/bin/bench-worktree $@ \
+	  benchmarks/$(BENCH-USER)/$$($(BENCH-CMD) machine $(BENCH-ARGS))
+
+# Remove the data worktree (or the link to it). The data branch and its
+# commits stay; files that were not committed there are lost.
+realclean::
+	@if [[ -e $(BENCH-STORE) || -L $(BENCH-STORE) ]]; then \
+	  set -x; \
+	  $(RM) -r $(BENCH-STORE); \
+	fi
+	git worktree prune
 
 update-clojure-sources:
 	scripts/rewrite-core/update-clojure-sources.sh \

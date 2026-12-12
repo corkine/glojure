@@ -82,6 +82,7 @@ var (
 	VarPrintReadably    = InternVarReplaceRoot(NSCore, NewSymbol("*print-readably*"), true).SetDynamic()
 	VarOut              = InternVarReplaceRoot(NSCore, NewSymbol("*out*"), os.Stdout).SetDynamic()
 	VarIn               = InternVarReplaceRoot(NSCore, NewSymbol("*in*"), os.Stdin).SetDynamic()
+	VarErr              = InternVarReplaceRoot(NSCore, NewSymbol("*err*"), os.Stderr).SetDynamic()
 	VarAssert           = InternVarReplaceRoot(NSCore, NewSymbol("*assert*"), false).SetDynamic()
 	VarCompileFiles     = InternVarReplaceRoot(NSCore, NewSymbol("*compile-files*"), false).SetDynamic()
 	VarFile             = InternVarReplaceRoot(NSCore, NewSymbol("*file*"), "NO_SOURCE_FILE").SetDynamic()
@@ -154,7 +155,9 @@ func NewVar(ns *Namespace, sym *Symbol) *Var {
 	b.root.val = &b.unbound
 	b.root.version = &b.root.cell
 	v.root.Store(&b.root)
-	b.meta.val = emptyMap
+	// The basis metadata (:ns and :name) is built on first use, so an
+	// intern costs no map allocation and no room in the block.
+	b.meta.val = pendingBasisMeta
 	v.meta.Store(&b.meta)
 	return v
 }
@@ -240,12 +243,32 @@ func (v *Var) Set(val interface{}) interface{} {
 	return val
 }
 
+// basisMeta adds the :ns and :name entries every Var carries, as
+// Clojure's Var.setMeta does.
+func (v *Var) basisMeta(meta IPersistentMap) IPersistentMap {
+	meta = Assoc(meta, KWNS, v.ns).(IPersistentMap)
+	return Assoc(meta, KWName, v.sym).(IPersistentMap)
+}
+
+// pendingBasisMeta marks a Var whose metadata is still only its basis.
+// It is one shared value, so that a Var carries nothing for it.
+var pendingBasisMeta = &basisMetaPending{}
+
+type basisMetaPending struct{ _ byte }
+
 func (v *Var) Meta() IPersistentMap {
-	value := v.meta.Load().(*Box).val
+	box := v.meta.Load().(*Box)
+	value := box.val
+	if _, ok := value.(*basisMetaPending); ok {
+		meta := v.basisMeta(emptyMap)
+		if v.meta.CompareAndSwap(box, NewBox(meta)) {
+			return meta
+		}
+		return v.Meta()
+	}
 	if lazy, ok := value.(*lazyVarMeta); ok {
 		lazy.once.Do(func() {
-			lazy.meta = lazy.fn()
-			lazy.meta = lazy.meta.Assoc(KWNS, v.ns).(IPersistentMap)
+			lazy.meta = v.basisMeta(lazy.fn())
 			lazy.fn = nil
 		})
 		return lazy.meta
@@ -256,8 +279,7 @@ func (v *Var) Meta() IPersistentMap {
 func (v *Var) SetMeta(meta IPersistentMap) {
 	// TODO: ResetMeta
 	v.isMacroCached.Store(0) // invalidate IsMacro cache
-	meta = Assoc(meta, KWNS, v.ns).(IPersistentMap)
-	v.meta.Store(NewBox(meta))
+	v.meta.Store(NewBox(v.basisMeta(meta)))
 }
 
 // SetMetaLazy defers construction of immutable metadata until it is observed.

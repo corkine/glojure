@@ -3,6 +3,7 @@
 /dist/
 /test/clojure-test-suite/
 /doc/repl/glj.wasm
+/doc/benchmark/
 /report.html
 .direnv
 
@@ -11,6 +12,7 @@
 
 # Ingy dev
 /.cache/
+/benchmarks
 /*.md
 /go.work
 /go.work.sum

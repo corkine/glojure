@@ -742,9 +742,15 @@ func TestGenerateLateBoundHostForm(t *testing.T) {
 	}
 	if got := output.String(); !strings.Contains(
 		got,
-		`LookupHostMember("clojure.lang.MapEntry", "create")`,
+		`:= aotHostMember0.Lookup()`,
 	) {
 		t.Fatalf("generated host lookup = %q", got)
+	}
+	if got := generator.aotDeclarations.String(); !strings.Contains(
+		got,
+		`NewHostMember("clojure.lang.MapEntry", "create")`,
+	) {
+		t.Fatalf("generated host member = %q", got)
 	}
 }
 
@@ -1220,6 +1226,166 @@ func TestInt64AOTSpeculatesOnlyBehindParameterGuard(t *testing.T) {
 	}
 	if !analysis.guardInt32Params {
 		t.Fatal("speculative addition omitted its parameter range guard")
+	}
+}
+
+func TestInt64AOTBranchRefinementAllowsDirectSelfCalls(t *testing.T) {
+	ns := lang.FindOrCreateNamespace(lang.NewSymbol("codegen.int64-refined"))
+	vr := ns.Intern(lang.NewSymbol("fib"))
+	n := lang.NewSymbol("n")
+	minus1 := aotTestNumbersCall("Minus", aotTestLocal(n), aotTestInt(1))
+	minus2 := aotTestNumbersCall("Minus", aotTestLocal(n), aotTestInt(2))
+	method := &ast.FnMethodNode{
+		Params:     []*ast.Node{aotTestBinding(n, nil)},
+		FixedArity: 1,
+		Body: aotTestIf(
+			aotTestNumbersCall("Lt", aotTestLocal(n), aotTestInt(2)),
+			aotTestLocal(n),
+			aotTestNumbersCall(
+				"Add",
+				aotTestInvoke(vr, minus1),
+				aotTestInvoke(vr, minus2),
+			),
+		),
+	}
+	target := &aotSpecializationTarget{vr: vr, arity: 1}
+	analysis := analyzeInt64AOTFunction(target, method, nil)
+	if analysis == nil {
+		t.Fatal("int64 recursive function was not specialized")
+	}
+	analysis.proveSafeOperations(method)
+	// In the else branch n is at least 2, so neither subtraction can
+	// overflow, whatever the caller passed.
+	for _, call := range []*ast.Node{minus1, minus2} {
+		if !analysis.uncheckedHostCalls[call.Sub.(*ast.HostCallNode)] {
+			t.Fatal("subtraction below a lower bound kept its overflow check")
+		}
+	}
+	if analysis.guardInt32Params {
+		t.Fatal("branch-proven subtraction still needs a parameter guard")
+	}
+	if !analysis.selfCallsCannotFail(target) {
+		t.Fatal("self calls that cannot fall back were not made direct")
+	}
+
+	target.rootVersionVar = "rootVersion"
+	if analysis.selfCallsCannotFail(target) {
+		t.Fatal("redefinable function received direct self calls")
+	}
+}
+
+func TestAnalyzeFloat64AOTMixedSignature(t *testing.T) {
+	ns := lang.FindOrCreateNamespace(lang.NewSymbol("codegen.float64-mixed"))
+	vr := ns.Intern(lang.NewSymbol("pick"))
+	x := lang.NewSymbol("x")
+	n := lang.NewSymbol("n")
+	// (if (< x 1.5) (quot n 2) n): x must be a float, n and the result
+	// integers.
+	method := &ast.FnMethodNode{
+		Params: []*ast.Node{
+			aotTestBinding(x, nil),
+			aotTestBinding(n, nil),
+		},
+		FixedArity: 2,
+		Body: aotTestIf(
+			aotTestNumbersCall("Lt", aotTestLocal(x), aotTestConst(float64(1.5))),
+			aotTestNumbersCall("Quotient", aotTestLocal(n), aotTestInt(2)),
+			aotTestLocal(n),
+		),
+	}
+	target := &aotSpecializationTarget{vr: vr, arity: 2}
+	analysis := analyzeFloat64AOTFunction(
+		target,
+		method,
+		map[*lang.Var]*aotSpecializationTarget{vr: target},
+	)
+	if analysis == nil {
+		t.Fatal("mixed float64/int64 function was not specialized")
+	}
+	params := analysis.paramTypes()
+	if len(params) != 2 || params[0] != float64AOTPrimitive ||
+		params[1] != int64AOTPrimitive {
+		t.Fatalf("parameter types = %v, want float64, int64", params)
+	}
+	if got := analysis.resultType(); got != int64AOTPrimitive {
+		t.Fatalf("result type = %v, want int64", got)
+	}
+}
+
+func TestInt64AOTModAndBitOperations(t *testing.T) {
+	ns := lang.FindOrCreateNamespace(lang.NewSymbol("codegen.int64-mod"))
+	vr := ns.Intern(lang.NewSymbol("mix"))
+	mod := lang.NSCore.Intern(lang.NewSymbol("mod"))
+	acc := lang.NewSymbol("acc")
+	i := lang.NewSymbol("i")
+
+	// (mod (+ (* acc 31) (bit-xor i (quot i 7))) 1000000007)
+	multiply := aotTestNumbersCall("Multiply", aotTestLocal(acc), aotTestInt(31))
+	add := aotTestNumbersCall(
+		"Add",
+		multiply,
+		aotTestNumbersCall(
+			"Xor",
+			aotTestLocal(i),
+			aotTestNumbersCall("Quotient", aotTestLocal(i), aotTestInt(7)),
+		),
+	)
+	method := &ast.FnMethodNode{
+		Params: []*ast.Node{
+			aotTestBinding(acc, nil),
+			aotTestBinding(i, nil),
+		},
+		FixedArity: 2,
+		Body:       aotTestInvoke(mod, add, aotTestInt(1000000007)),
+	}
+	analysis := analyzeInt64AOTFunction(
+		&aotSpecializationTarget{vr: vr, arity: 2},
+		method,
+		nil,
+	)
+	if analysis == nil {
+		t.Fatal("function using mod and bit-xor was not specialized")
+	}
+	analysis.proveSafeOperations(method)
+	for _, call := range []*ast.Node{multiply, add} {
+		if !analysis.uncheckedHostCalls[call.Sub.(*ast.HostCallNode)] {
+			t.Fatal("signed-32 arithmetic under mod kept its overflow check")
+		}
+	}
+
+	method.Body = aotTestInvoke(mod, add, aotTestConst(float64(2)))
+	if analysis := analyzeInt64AOTFunction(
+		&aotSpecializationTarget{vr: vr, arity: 2},
+		method,
+		nil,
+	); analysis != nil {
+		t.Fatal("mod by a float received an int64 specialization")
+	}
+}
+
+func TestInt64AOTBitAndModRanges(t *testing.T) {
+	known := func(min, max int64) int64AOTInterval {
+		return int64AOTInterval{min: min, max: max, known: true}
+	}
+	if got, want := int64AOTBitRange(known(0, 5), known(0, 9)),
+		known(0, 15); got != want {
+		t.Fatalf("bit range of non-negative values = %+v, want %+v", got, want)
+	}
+	if got, want := int64AOTBitRange(known(-3, 5), known(0, 9)),
+		known(-16, 15); got != want {
+		t.Fatalf("bit range of signed values = %+v, want %+v", got, want)
+	}
+	if got := int64AOTBitRange(known(0, 5), int64AOTInterval{}); got.known {
+		t.Fatalf("bit range with an unknown side = %+v", got)
+	}
+	if got, want := int64AOTModRange(known(7, 7)), known(0, 6); got != want {
+		t.Fatalf("mod range = %+v, want %+v", got, want)
+	}
+	if got, want := int64AOTModRange(known(-7, -7)), known(-6, 0); got != want {
+		t.Fatalf("negative mod range = %+v, want %+v", got, want)
+	}
+	if got := int64AOTModRange(known(-1, 1)); got.known {
+		t.Fatalf("mod range across zero = %+v", got)
 	}
 }
 

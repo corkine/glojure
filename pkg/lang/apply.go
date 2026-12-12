@@ -46,6 +46,10 @@ func Apply(fn interface{}, args []interface{}) interface{} {
 		panic(fmt.Errorf("cannot call unbound var: %s", uv.String()))
 	}
 
+	if res, ok := applyKnownFunc(fn, args); ok {
+		return res
+	}
+
 	goVal := reflect.ValueOf(fn)
 
 	gvKind := goVal.Kind()
@@ -162,6 +166,13 @@ func Apply1(fn interface{}, a0 any) any {
 		default:
 			return Apply(fn, []any{a0})
 		}
+	case func(float64) float64:
+		// Host math functions (Math/sqrt and friends) called with the
+		// float they expect need no reflective coercion.
+		if x, ok := a0.(float64); ok {
+			return f(x)
+		}
+		return Apply(fn, []any{a0})
 	case func(string) string:
 		return f(a0.(string))
 	case func(string) *regexp.Regexp:
@@ -496,4 +507,52 @@ func reflectFuncFromIFn(targetType reflect.Type, applyer IFn) func(args []reflec
 
 		return ret
 	}
+}
+
+// HostStringArg is the coercion of a host call argument to a string
+// parameter, for compiled code that calls the method directly.
+func HostStringArg(x any) string {
+	if s, ok := x.(string); ok {
+		return s
+	}
+	v, err := coerceGoValue(reflect.TypeFor[string](), x)
+	if err != nil {
+		panic(fmt.Errorf("argument: %s", err))
+	}
+	return v.String()
+}
+
+// applyKnownFunc calls the Go functions behind ex-info and ex-data without
+// reflection when the arguments already have the parameter types. Anything
+// else reports false and takes the reflective path, which also produces the
+// argument errors.
+func applyKnownFunc(fn any, args []any) (any, bool) {
+	switch f := fn.(type) {
+	case func(error) IPersistentMap:
+		if len(args) != 1 {
+			return nil, false
+		}
+		err, ok := args[0].(error)
+		if !ok {
+			return nil, false
+		}
+		if data := f(err); data != nil {
+			return data, true
+		}
+		return nil, true
+	case func(string, IPersistentMap) *ExceptionInfo:
+		if len(args) != 2 {
+			return nil, false
+		}
+		msg, ok := args[0].(string)
+		if !ok {
+			return nil, false
+		}
+		data, ok := args[1].(IPersistentMap)
+		if !ok {
+			return nil, false
+		}
+		return f(msg, data), true
+	}
+	return nil, false
 }

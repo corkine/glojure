@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unsafe"
 
 	juuid "github.com/gloathub/gojava/uuid"
 	"github.com/glojurelang/glojure/pkg/ast"
@@ -162,6 +163,7 @@ type Generator struct {
 	valueInits []*valueInit // map of value initializations
 
 	aotDeclarations bytes.Buffer
+	hostMembers     int
 	aotCallTargets  map[*lang.Var]*aotSpecializationTarget
 	// metaFnRaw maps the variable holding a metadata-carrying function
 	// wrapper (see lang.MetaFn) back to the raw FnFuncN variable, so
@@ -169,6 +171,7 @@ type Generator struct {
 	metaFnRaw              map[string]string
 	aotExternalCallTargets map[aotExternalCallKey]*aotExternalCallTarget
 	aotNamespace           *lang.Namespace
+	funcVars               map[unsafe.Pointer]*lang.Var
 	directLink             bool
 
 	// Fields for handling closures
@@ -186,6 +189,7 @@ var (
 		// initialized by the runtime
 		"#'clojure.core/*in*":            true,
 		"#'clojure.core/*out*":           true,
+		"#'clojure.core/*err*":           true,
 		"#'clojure.core/*compile-files*": true,
 		"#'clojure.core/load-file":       true,
 		"#'clojure.core/add-load-path":   true,
@@ -385,6 +389,7 @@ func (g *Generator) Generate(ns *lang.Namespace) error {
 			return fmt.Errorf("failed to generate code for var %s: %w", nv.name, err)
 		}
 	}
+	g.generateDerives(ns)
 
 	////////////////////////////////////////////////////////////////////////////////
 	coreNativeLinks := g.generateCoreNativeLinks()
@@ -788,6 +793,8 @@ func (g *Generator) generateValue(value any) string {
 		return g.allocAOTRecordType(v).descriptorGo
 	case *lang.RecordConstructor:
 		return g.generateRecordConstructorValue(v)
+	case lang.RecordValue:
+		return g.generateRecordValue(v)
 	case *lang.Class:
 		return g.generateClassValue(v)
 	case *juuid.UUID:
@@ -921,35 +928,60 @@ func (g *Generator) generateValue(value any) string {
 
 		if rv.IsValid() && rv.Kind() == reflect.Func {
 			if fn := goruntime.FuncForPC(rv.Pointer()); fn != nil {
-				const langPrefix = "github.com/glojurelang/glojure/pkg/lang."
-				if name := strings.TrimPrefix(fn.Name(), langPrefix); name != fn.Name() && token.IsIdentifier(name) {
-					return "lang." + name
+				if name, ok := g.generateGoFuncName(fn.Name()); ok {
+					return name
 				}
-				if name := strings.TrimPrefix(fn.Name(), "math."); name != fn.Name() && token.IsIdentifier(name) {
-					return g.addImportWithAlias("math") + "." + name
-				}
-				if pkgName, name, ok := strings.Cut(fn.Name(), "."); ok &&
-					token.IsIdentifier(name) &&
-					map[string]bool{
-						"errors":  true,
-						"fmt":     true,
-						"sort":    true,
-						"strings": true,
-					}[pkgName] {
-					return g.addImportWithAlias(pkgName) + "." + name
-				}
-				if dot := strings.LastIndexByte(fn.Name(), '.'); dot > 0 {
-					pkgPath, name := fn.Name()[:dot], fn.Name()[dot+1:]
-					pkgBase := pkgPath[strings.LastIndexByte(pkgPath, '/')+1:]
-					if !strings.ContainsRune(pkgBase, '.') && token.IsIdentifier(name) {
-						return g.addImportWithAlias(pkgPath) + "." + name
-					}
+				if vr := g.varForFuncValue(v); vr != nil {
+					return g.generateVarValue(vr)
 				}
 				panic(fmt.Sprintf("unsupported function value %T (%s)", v, fn.Name()))
 			}
 		}
 		panic(fmt.Sprintf("unsupported value type %T: %v", v, v))
 	}
+}
+
+// generateGoFuncName returns the Go expression that names a package level
+// function, given its full runtime name. A closure has no such name.
+func (g *Generator) generateGoFuncName(fullName string) (string, bool) {
+	const langPrefix = "github.com/glojurelang/glojure/pkg/lang."
+	if name := strings.TrimPrefix(fullName, langPrefix); name != fullName && token.IsIdentifier(name) {
+		return "lang." + name, true
+	}
+	if name := strings.TrimPrefix(fullName, "math."); name != fullName && token.IsIdentifier(name) {
+		return g.addImportWithAlias("math") + "." + name, true
+	}
+	if pkgName, name, ok := strings.Cut(fullName, "."); ok &&
+		token.IsIdentifier(name) &&
+		map[string]bool{
+			"errors":  true,
+			"fmt":     true,
+			"sort":    true,
+			"strings": true,
+		}[pkgName] {
+		return g.addImportWithAlias(pkgName) + "." + name, true
+	}
+	if dot := strings.LastIndexByte(fullName, '.'); dot > 0 {
+		pkgPath, name := fullName[:dot], fullName[dot+1:]
+		pkgBase := pkgPath[strings.LastIndexByte(pkgPath, '/')+1:]
+		if !strings.ContainsRune(pkgBase, '.') && token.IsIdentifier(name) {
+			return g.addImportWithAlias(pkgPath) + "." + name, true
+		}
+	}
+	return "", false
+}
+
+// isNamedGoFunc reports whether generateValue can name a function value.
+func (g *Generator) isNamedGoFunc(v any) bool {
+	if _, ok := getWellKnownFunctionName(v); ok {
+		return true
+	}
+	fn := goruntime.FuncForPC(reflect.ValueOf(v).Pointer())
+	if fn == nil {
+		return false
+	}
+	_, ok := g.generateGoFuncName(fn.Name())
+	return ok
 }
 
 // generateNamedScalarValue emits constants whose Go type has a name, such as
@@ -1448,6 +1480,9 @@ func (g *Generator) generateMultiFn(mf *lang.MultiFn) string {
 }
 
 func (g *Generator) generateFnFunc(fn lang.FnFunc) string {
+	if vr := g.varForFuncValue(fn); vr != nil {
+		return g.generateVarValue(vr)
+	}
 	name := "unknown"
 	if runtimeFn := goruntime.FuncForPC(reflect.ValueOf(fn).Pointer()); runtimeFn != nil {
 		name = runtimeFn.Name()
@@ -2122,6 +2157,9 @@ func (g *Generator) generateInvokeDefault(invokeNode *ast.InvokeNode) string {
 					break
 				}
 			}
+			// A closure, such as a registered host wrapper, has no name to
+			// call directly and takes the general path below.
+			directCall = directCall && g.isNamedGoFunc(value)
 			if directCall {
 				fnExpr = g.generateValue(value)
 			}
@@ -3288,6 +3326,8 @@ func convertDirectHostArg(paramType reflect.Type, arg string) (string, bool) {
 		return arg, true
 	case reflect.TypeFor[int]():
 		return "lang.IntCast(" + arg + ")", true
+	case reflect.TypeFor[string]():
+		return "lang.HostStringArg(" + arg + ")", true
 	default:
 		// Keep the reflective path when codegen cannot preserve Glojure's
 		// host-argument coercion semantics.
@@ -3547,8 +3587,12 @@ func (g *Generator) generateMaybeHostForm(node *ast.Node) string {
 	export := maybeHostNode.Class + "." + maybeHostNode.Field.Name()
 	resultID := g.allocateTempVar()
 	alias := g.addImportWithAlias("github.com/glojurelang/glojure/pkg/pkgmap")
-	g.writef("%s, ok := %s.LookupHostMember(%q, %q)\n",
-		resultID, alias, maybeHostNode.Class, maybeHostNode.Field.Name())
+	// The member is resolved once per call site, not once per call.
+	member := fmt.Sprintf("aotHostMember%d", g.hostMembers)
+	g.hostMembers++
+	fmt.Fprintf(&g.aotDeclarations, "var %s = %s.NewHostMember(%q, %q)\n",
+		member, alias, maybeHostNode.Class, maybeHostNode.Field.Name())
+	g.writef("%s, ok := %s.Lookup()\n", resultID, member)
 	g.writef("if !ok {\n")
 	g.writef("  panic(lang.NewIllegalArgumentError(%q))\n", "unable to resolve host form: "+export)
 	g.writef("}\n")
@@ -4208,4 +4252,104 @@ func constantCollectionValue(node *ast.Node) (any, bool) {
 		}
 	}
 	return nil, false
+}
+
+// funcIdentity returns what tells one Go function value from another:
+// the address of its closure object. The code address that reflect
+// gives is shared by every closure made from one function literal.
+func funcIdentity(v any) unsafe.Pointer {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() || rv.Kind() != reflect.Func || rv.IsNil() {
+		return nil
+	}
+	// A function value is a single pointer, so an interface holds it
+	// directly in its data word.
+	return (*[2]unsafe.Pointer)(unsafe.Pointer(&v))[1]
+}
+
+// varForFuncValue finds a var of another namespace whose root is the Go
+// function v, such as clojure.core/identity given to defmulti. The
+// function has no name to write, but the var has.
+func (g *Generator) varForFuncValue(v any) *lang.Var {
+	id := funcIdentity(v)
+	if id == nil {
+		return nil
+	}
+	if g.funcVars == nil {
+		g.funcVars = map[unsafe.Pointer]*lang.Var{}
+		for nss := lang.AllNamespaces(); nss != nil; nss = nss.Next() {
+			ns := nss.First().(*lang.Namespace)
+			if ns == g.aotNamespace {
+				// Its vars are what is being generated.
+				continue
+			}
+			for seq := ns.Mappings().Seq(); seq != nil; seq = seq.Next() {
+				second, _ := lang.Nth(seq.First(), 1)
+				vr, ok := second.(*lang.Var)
+				if !ok || vr.Namespace() != ns || vr.IsMacro() || !vr.HasRoot() {
+					continue
+				}
+				key := funcIdentity(vr.Get())
+				if key == nil {
+					continue
+				}
+				if old := g.funcVars[key]; old == nil || varBefore(vr, old) {
+					g.funcVars[key] = vr
+				}
+			}
+		}
+	}
+	return g.funcVars[id]
+}
+
+// varBefore orders the vars that hold one function: clojure.core first,
+// then by name, so the choice does not depend on map order.
+func varBefore(a, b *lang.Var) bool {
+	const core = "clojure.core"
+	an, bn := a.Namespace().Name().String(), b.Namespace().Name().String()
+	if (an == core) != (bn == core) {
+		return an == core
+	}
+	return a.String() < b.String()
+}
+
+// generateVarValue writes a read of the root of vr and returns the
+// variable holding it. The variable has the type of the value when that
+// is a type of lang, as the value written out in full would have.
+func (g *Generator) generateVarValue(vr *lang.Var) string {
+	const langPath = "github.com/glojurelang/glojure/pkg/lang"
+	assert := ""
+	if t := reflect.TypeOf(vr.Get()); t != nil && t.PkgPath() == langPath {
+		assert = ".(lang." + t.Name() + ")"
+	}
+	varId := g.allocVarVar(vr.Namespace().Name().String(),
+		vr.Symbol().String())
+	if g.currentValueInit != nil && varId != g.currentValueInit.name {
+		g.currentValueInit.deps[varId] = struct{}{}
+	}
+	resultId := g.allocateTempVar()
+	g.writef("%s := checkDerefVar(%s)%s\n", resultId, varId, assert)
+	return resultId
+}
+
+// generateDerives replays what the namespace added to the global
+// hierarchy while it loaded. A relationship that already holds, from
+// another namespace, is left alone, since derive refuses it.
+func (g *Generator) generateDerives(ns *lang.Namespace) {
+	pairs := derivesOf(ns)
+	if len(pairs) == 0 {
+		return
+	}
+	isa := g.allocVarVar("clojure.core", "isa?")
+	derive := g.allocVarVar("clojure.core", "derive")
+	g.writef("// derive\n{\n")
+	g.writef("isa := checkDerefVar(%s)\n", isa)
+	g.writef("derive := checkDerefVar(%s)\n", derive)
+	for _, p := range pairs {
+		tag := g.generateValue(p.tag)
+		parent := g.generateValue(p.parent)
+		g.writef("if !lang.IsTruthy(lang.Apply2(isa, %s, %s)) {\n", tag, parent)
+		g.writef("lang.Apply2(derive, %s, %s)\n}\n", tag, parent)
+	}
+	g.writef("}\n")
 }
